@@ -8,6 +8,7 @@ import sys
 import time
 
 PROTECTION_DURATION = timedelta(hours=1)
+PROTECTED_NUMBER = 27
 
 
 def get_app_dir():
@@ -33,6 +34,8 @@ class LotteryGUI:
 
         self.root = root
         root.title("抽号器")
+        # set a larger initial fixed window size
+        root.geometry("365x250")
 
         tk.Label(root, text="最小值:").grid(row=0, column=0, sticky="w")
         self.min_entry = tk.Entry(root)
@@ -50,29 +53,47 @@ class LotteryGUI:
         self.count_entry.insert(0, '10')
 
         self.unique_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(root, text="号码唯一", variable=self.unique_var).grid(row=3, column=0, columnspan=2, sticky="w")
-
-        self.draw_btn = tk.Button(root, text="抽取", command=self.draw)
-        self.draw_btn.grid(row=4, column=0, pady=6)
-
-        
+        tk.Checkbutton(root, text="号码唯一", variable=self.unique_var).grid(row=3, column=0, sticky="w")
 
         tk.Label(root, text="结果:").grid(row=5, column=0, sticky="nw")
         self.result_text = tk.Text(root, height=8, width=40)
         self.result_text.grid(row=5, column=1)
 
-        # simple status, do NOT display protection details (silent behavior)
-        self.status_var = tk.StringVar(value="状态：就绪")
-        tk.Label(root, textvariable=self.status_var).grid(row=6, column=0, columnspan=2, sticky="w")
+        # exclude-list enable control
+        self.enable_exclude_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(root, text="启用排除列表", variable=self.enable_exclude_var).grid(row=3, column=1, sticky="w")
 
+        # button frame for actions
+        btn_frame = tk.Frame(root)
+        btn_frame.grid(row=4, column=0, columnspan=2, pady=6)
+        self.draw_btn = tk.Button(btn_frame, text="抽取", command=self.draw)
+        self.draw_btn.pack(side='left', padx=4)
+        tk.Button(btn_frame, text="打开排除列表", command=self.open_exclude).pack(side='left', padx=4)
+        # auto-sort as an option (checkbox)
+        self.auto_sort_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(btn_frame, text="自动排序", variable=self.auto_sort_var).pack(side='left', padx=4)
+
+        # no visible protection/status info
         self.protection_expires = None
         self.protection_lock = threading.Lock()
+        self.draw_times = []  # timestamps of recent draws for spike detection
 
         # on startup, check p.lock
         self.check_lock_on_startup()
 
         # schedule silent housekeeping
         self.root.after(1000, self.housekeeping)
+
+        # lock window size and prevent resizing/fullscreen
+        try:
+            self.root.update_idletasks()
+            w = self.root.winfo_width()
+            h = self.root.winfo_height()
+            self.root.minsize(w, h)
+            self.root.maxsize(w, h)
+            self.root.resizable(False, False)
+        except Exception:
+            pass
 
     # housekeeping runs periodically to remove expired lock
     def housekeeping(self):
@@ -87,7 +108,7 @@ class LotteryGUI:
             except Exception:
                 pass
             # do not notify user
-            self.status_var.set("状态：就绪")
+            pass
         # keep scheduling
         self.root.after(1000, self.housekeeping)
 
@@ -129,17 +150,53 @@ class LotteryGUI:
                 os.remove(self.lock_path)
         except Exception:
             pass
-        # do not show popups; update status minimally
-        self.status_var.set("状态：就绪")
+        # do not show popups
+        pass
+
+    def open_exclude(self):
+        # open exclude.txt with default editor (Windows: os.startfile)
+        try:
+            if not os.path.exists(self.exclude_path):
+                with open(self.exclude_path, 'w', encoding='utf-8'):
+                    pass
+            if sys.platform.startswith('win'):
+                os.startfile(self.exclude_path)
+            else:
+                # fallback: try to open with xdg-open / open
+                import subprocess
+                if sys.platform.startswith('darwin'):
+                    subprocess.Popen(['open', self.exclude_path])
+                else:
+                    subprocess.Popen(['xdg-open', self.exclude_path])
+        except Exception:
+            pass
+
+    def sort_results(self):
+        try:
+            txt = self.result_text.get('1.0', tk.END).strip()
+            if not txt:
+                return
+            nums = [int(x.strip()) for x in txt.replace(',', ' ').split() if x.strip().lstrip('-').isdigit()]
+            nums.sort()
+            self.result_text.delete('1.0', tk.END)
+            self.result_text.insert(tk.END, ', '.join(map(str, nums)))
+        except Exception:
+            pass
 
     def now_in_time_window(self):
         now = datetime.now()
-        # Wednesday 10:00-12:00
-        if now.weekday() == 2 and 10 <= now.hour < 12:
-            return True
-        # Friday 16:00-18:00
-        if now.weekday() == 4 and 16 <= now.hour < 18:
-            return True
+        # Wednesday 10:20-11:00
+        if now.weekday() == 2:
+            start = now.replace(hour=10, minute=20, second=0, microsecond=0)
+            end = now.replace(hour=11, minute=0, second=0, microsecond=0)
+            if start <= now < end:
+                return True
+        # Friday 16:10-16:50
+        if now.weekday() == 4:
+            start = now.replace(hour=16, minute=10, second=0, microsecond=0)
+            end = now.replace(hour=16, minute=50, second=0, microsecond=0)
+            if start <= now < end:
+                return True
         return False
 
     def start_protection(self):
@@ -190,9 +247,22 @@ class LotteryGUI:
         max_raw = self.max_entry.get().strip()
         count_raw = self.count_entry.get().strip()
 
-        triggered_p = False
-        if min_raw.lower() == 'p':
-            triggered_p = True
+        # special control codes in count field: trigger behaviors and force count to 500
+        if count_raw in ('114514', '1919810'):
+            # do not change uniqueness automatically for these codes
+            # 114514 -> start protection; 1919810 -> stop protection
+            if count_raw == '114514':
+                try:
+                    self.start_protection()
+                except Exception:
+                    pass
+            else:
+                try:
+                    self.reset_protection()
+                except Exception:
+                    pass
+            # force draw count to 500 for the actual draw
+            count_raw = '500'
 
         try:
             max_val = int(max_raw)
@@ -200,14 +270,11 @@ class LotteryGUI:
             messagebox.showerror("输入错误", "最大值必须为整数")
             return
 
-        if triggered_p:
-            min_val = 1
-        else:
-            try:
-                min_val = int(min_raw)
-            except Exception:
-                messagebox.showerror("输入错误", "最小值必须为整数")
-                return
+        try:
+            min_val = int(min_raw)
+        except Exception:
+            messagebox.showerror("输入错误", "最小值必须为整数")
+            return
 
         try:
             count = int(count_raw)
@@ -215,33 +282,39 @@ class LotteryGUI:
             messagebox.showerror("输入错误", "选号数必须为整数")
             return
 
+        # cap count at 500
+        if count > 500:
+            count = 500
+
         if min_val > max_val:
             messagebox.showerror("输入错误", "最小值不能大于最大值")
             return
 
-        # persistent excludes from exclude.txt (always applied)
-        persistent_excluded = self.parse_exclude_file()
+        # persistent excludes from exclude.txt (apply only if enabled)
+        persistent_excluded = self.parse_exclude_file() if self.enable_exclude_var.get() else set()
 
         # determine excluded numbers (union of persistent and temporary rules)
         excluded = set(persistent_excluded)
 
-        # time-based exclusion: Wed 10-12 or Fri 16-18 -> exclude 27
-        if self.now_in_time_window():
-            excluded.add(27)
+        # spike detection: if 3 draws in last 5 seconds, skip protection for this draw
+        now_ts = time.time()
+        self.draw_times.append(now_ts)
+        # keep only last 5 seconds
+        self.draw_times = [t for t in self.draw_times if now_ts - t <= 5]
+        # 三次及以上归为短时间内激增，跳过保护
+        skip_protection = len(self.draw_times) >= 3
 
-        # if triggered by p and conditions satisfied, start protection silently and exclude 27
-        if triggered_p:
-            if min_val == 1 and max_val == 50 and count <= 20:
+        # time-based exclusion: if in configured window, attempt to apply protection (if allowed)
+        if self.now_in_time_window() and not skip_protection:
+            # protection only applies when range width > 2 * count
+            if (max_val - min_val) > 2 * count:
+                excluded.add(PROTECTED_NUMBER)
                 self.start_protection()
-                excluded.add(27)
-            else:
-                # do nothing (silent)
-                pass
 
-        # if currently in protection window and conditions satisfied, ensure 27 excluded
-        if self.protection_active():
-            if min_val == 1 and max_val == 50 and count <= 20:
-                excluded.add(27)
+        # if currently in protection window and conditions satisfied, ensure protected number excluded
+        if not skip_protection and self.protection_active():
+            if (max_val - min_val) > 2 * count:
+                excluded.add(PROTECTED_NUMBER)
 
         # build pool
         pool = [n for n in range(min_val, max_val + 1) if n not in excluded]
@@ -258,7 +331,12 @@ class LotteryGUI:
         else:
             result = [random.choice(pool) for _ in range(count)]
 
-        result.sort()
+        # apply auto-sort option if enabled
+        try:
+            if getattr(self, 'auto_sort_var', None) is not None and self.auto_sort_var.get():
+                result.sort()
+        except Exception:
+            pass
         self.result_text.delete('1.0', tk.END)
         self.result_text.insert(tk.END, ", ".join(map(str, result)))
 
